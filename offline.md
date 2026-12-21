@@ -265,3 +265,174 @@ catch → pending?.abort(); finally → cancels the lyric/artwork jobs on every 
 Files: ManifestFile.kt, OfflineHls.kt, OfflineDash.kt, DownloadStore.orphanedPackages/reclaimOrphanedPackages.
 
 [VERIFIED] A stream that arrives as an index (HLS .m3u8 or DASH .mpd) takes one of two routes in sourceRoute (L1543):
+
+
+2.0
+High-Level Architecture: How Offline & Local Music Work Together in BitChord
+[VERIFIED IN BITCHORD] BitChord does not build two separate players or two separate UIs for streaming vs. local/offline audio. Instead, it converges six distinct local/offline/self-hosted audio origins into a single domain model (Song), a single navigation convention (local:* browse IDs), and a single Media3 PlaybackService pipeline that branches cleanly by URI scheme (file://, content://, smb://, http(s)://, bitchord://).
+
+3.1 System Architecture Diagram ([VERIFIED IN BITCHORD])
+flowchart TB
+    subgraph Origins["1. Audio & Library Origins"]
+        MS["Device Storage (MediaStore)\nLocalMediaRepository.getLocalMusic()"]
+        USB["TV Mounted USB Storage\nTvUsbMusic.withUsbDrives()"]
+        DL["Saved Offline Downloads\nDownloads + DownloadStore\n(Private filesDir OR Music/BitChord)"]
+        HLS["Offline Manifest Packages\nOfflineHls + OfflineDash\n(filesDir/offline-hls/<sha256_16>/playlist.m3u8)"]
+        AC["Played Stream Disk Cache\nAudioCache (SimpleCache)\n(noBackupFilesDir/audio_cache)"]
+        LAN["Self-Hosted LAN / Cloud Shares\nSmbRepository (smb://) & WebDavRepository"]
+    end
+
+    subgraph Domain["2. Unified Domain & Persistence"]
+        SONG["Song (shared/.../Models.kt)\n• videoId (YT ID | content:// | file:// | smb: | webdav: | sourceKey)\n• localUri & localPath\n• trackNumber, downloadFormat, timestamps"]
+        OPL["OfflinePlaylists\n(bitchord_offline_playlists JSON)\nlocal:offline:liked + user playlists"]
+        GRP["LocalGroups\nDynamic tag/path grouping:\nAlbums • Artists • Folders • Collections"]
+        EMB_L["EmbeddedLyrics + MediaTagger\n• BITCHORD_LYRICS (A2 word-sync)\n• ©lyr / LYRICS / USLT (portable LRC)\n• lyrics.lrc + cover.jpg sidecars"]
+    end
+
+    subgraph Session["3. Media3 Playback & Session Engine (PlaybackService)"]
+        TMI["Song.toMediaItem() (PlayerConnection.kt)\n1. Check localUri / Downloads.verifiedSavedUri(videoId)\n2. Swap content:// -> file:// for MP4/M4A/ALAC/DSF/DFF\n3. Pack EXTRA_LOCAL_URI & EXTRA_LOCAL_PATH in MediaMetadata.extras"]
+        DSF["DataSource Chain\nAudioCache.playbackFactory()\n├─ file:// & content:// -> Bypass SimpleCache -> File/ContentDataSource\n├─ smb:// -> SmbDataSource -> SimpleCache\n└─ bitchord:// -> SimpleCache -> ResolvingDataSource -> ChunkedDataSource"]
+        EXT["Extractors & Renderers\n• DsdExtractorsFactory (DSF/DFF/DST -> 176.4kHz Float PCM)\n• Media3 DefaultExtractors (FLAC, MP4/fMP4, Ogg, MP3, WebM, HLS)\n• MediaCodecAudioRenderer (ALAC filtered out)\n• FfmpegAudioRenderer fallback (ALAC, AC-4, E-AC-3, TrueHD, DTS)\n• BitPerfectRoutingSink (USB DAC / AAudio Exclusive)"]
+        REC["Self-Healing & Offline Services\n• restreamMissingLocalFile() on ENOENT\n• TrackAnalyzer via LocalAudioSource (Os.pread)\n• Android Auto / Voice offlineQueryMatches() + CarArtworkProvider"]
+    end
+
+    MS --> SONG
+    USB --> SONG
+    DL --> SONG
+    HLS --> SONG
+    AC --> SONG
+    LAN --> SONG
+
+    SONG --> OPL
+    SONG --> GRP
+    DL --> EMB_L
+    EMB_L --> REC
+
+    SONG --> TMI --> DSF --> EXT --> REC
+3.2 Complete local:* Browse ID Routing Table ([VERIFIED IN BITCHORD])
+All offline, device-local, cached, and self-hosted pages route through MainViewModel.localPageState(browseId) and render using DetailScreen + LocalFolder:
+
+browseId Pattern	Owner / Constant	Backing Source	Tabs / Capabilities
+local:downloads	Hardcoded in MainViewModel & LibraryPhoneParts	Downloads.getDownloadedSongs(context)	SONGS, ARTISTS, ALBUMS (collections merged first); multi-select delete & WebDAV upload
+local:all	Hardcoded in MainViewModel & LibraryPhoneParts	LocalMediaRepository.getLocalMusic(context) (+ TvUsbMusic hook on TV)	SONGS, ARTISTS, ALBUMS, PLAYLISTS (OfflinePlaylists), FOLDERS (device directories)
+local:cache	CACHE_FOLDER_BROWSE_ID in LibraryPhoneParts.kt	AudioCache.cachedSongs() (entries with bc_played == "1")	SONGS, ARTISTS, ALBUMS; 1-tap zero-network Save to Downloads (preferCachedCopy) & Remove from Cache
+local:offline:liked & local:offline:<id>	OfflinePlaylists.PREFIX ("local:offline:")	OfflinePlaylists + LocalMediaRepository.present()	Purely on-device playlists keyed by Song.localUri (never touches Google/YouTube account)
+local:playlist:<id>	Downloads.PLAYLIST_PREFIX ("local:playlist:")	Downloads.getCollectionSongs(context, id) (or LocalPlaylistStore if sp_local_*)	Whole-downloaded albums & playlists on Library's "On Device" shelf; also shown offline as immediate fallback when opening remote VL... / MPREb... pages (downloadedCopyOf)
+local:group:album:<folder>:<name>	LocalGroups.PREFIX ("local:group:")	LocalGroups.songsOf() sorted via sortedForAlbum() (trackNumber then title)	Dedicated release page for any tag-derived local album
+local:group:artist:<folder>:<name>	LocalGroups.PREFIX	LocalGroups.songsOf() sorted case-insensitively by title	Dedicated artist tracklist page
+local:group:folder:<folder>:<path>	LocalGroups.PREFIX	LocalGroups.songsOf() filtered by parent directory of Song.localPath	Directory-level playback view (strips /storage/emulated/0/, preserves SD card volume ID)
+local:smb / local:webdav	SmbConfig.BROWSE_ID / WebDavConfig.BROWSE_ID	SmbRepository.getSongs() / WebDavRepository.getSongs()	LAN SMB2/3 shares & WebDAV servers rendered through the exact same LocalFolder UI
+4. Exhaustive File Map & Subsystem Walkthrough ([VERIFIED IN BITCHORD])
+Every file path below is verified at commit 7fea3d11b6e76d142ff78ce36fd24034c820cac0.
+
+4.1 Unified Domain Model & Track Identity
+shared/src/commonMain/kotlin/com/music/bitchord/data/model/Models.kt
+shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/model/DeviceSong.kt
+shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/settings/LibraryEnums.kt
+How they work together:
+
+Song carries both remote and local identity simultaneously:
+For an on-device file not downloaded by BitChord, videoId is its content://media/external/audio/media/<id> (or file://...) string, and localUri holds the same URI while localPath holds MediaStore.Audio.Media.DATA.
+For a track downloaded by BitChord, videoId remains the catalogue ID (e.g., 11-char YouTube ID or sourceConfigId|trackId) while localUri points to the saved content:// or file:// audio file. Crucially, when LocalMediaRepository.getLocalMusic() scans the whole device—including Music/BitChord—it reverses Downloads.saved.value (uri -> videoId) so exported downloads retain their real YouTube videoId for scrobbling, lyrics, and play-count sync.
+Cross-catalogue row highlighting (playingRowMatcher & isSameTrackAs): When playing a local file while browsing an album or search list, playingRowMatcher(rows, current) checks exact videoId (+ setVideoId playlist slot) first, and falls back to exact title == other.title && artist == other.artist on the first matching row.
+Like-store routing (Song.usesDeviceLikes(signedIn)): In DeviceSong.kt, pure device tracks (content://, file://), remote file shares (smb:, webdav:), and downloaded third-party source tracks always write hearts to OfflinePlaylists (local:offline:liked). Downloaded YouTube tracks write to the signed-in YouTube account when signed in, and gracefully fall back to OfflinePlaylists when signed out.
+4.2 On-Device Local Music Scanning, Filtering, SAF Folders, Intents & USB Drives
+app/src/main/AndroidManifest.xml
+app/src/main/java/com/music/bitchord/data/LocalMediaRepository.kt
+app/src/main/java/com/music/bitchord/data/LocalGroups.kt
+app/src/main/java/com/music/bitchord/playback/MusicLink.kt
+app/src/main/java/com/music/bitchord/MainActivity.kt
+tv/src/main/java/com/music/bitchord/data/TvUsbMusic.kt
+Verified Implementation Details (and Subtle Quirks You Must Know):
+
+Scoped Storage & Granular Media Permissions:
+API 33+ (TIRAMISU): requests android.permission.READ_MEDIA_AUDIO.
+API 26–32: requests android.permission.READ_EXTERNAL_STORAGE (android:maxSdkVersion="32").
+API 26–28 only: declares android.permission.WRITE_EXTERNAL_STORAGE (android:maxSdkVersion="28"), because API 29+ exports into Music/BitChord via MediaStore (IS_PENDING = 1 → 0), which requires zero write permissions for app-created rows.
+Two-Stage Anti-Junk Audio Filter (filterNonMusicAudio = true by default):
+SQL gate: IS_MUSIC != 0 AND (DURATION >= 30000 OR DURATION <= 0 OR DURATION IS NULL) AND IS_ALARM = 0 AND IS_NOTIFICATION = 0 AND IS_RINGTONE = 0 AND IS_PODCAST = 0 (API 29+). Notice the crucial zero/NULL duration exemption: fragmented MP4s (e.g., ALAC downloads) often scan into MediaStore with DURATION = 0, and high-rate DSD (.dsf/.dff) scans with DURATION = NULL. Rejecting DURATION < 30000 naively in SQL would silently hide audiophile ALAC and DSD libraries!
+Vendor-independent path & extension gate (isEligibleLocalMusic): Rejects durations in 1..29_999 ms, restricts extensions to mp3, m4a, mp4, flac, ogg, opus, aac, webm, dsf, dff (note: .wav is intentionally excluded here to block voice-recorder files, as tested in LocalMediaFilterTest.kt), and blocks path substrings /alarms/, /notifications/, /ringtones/, /podcasts/, /audiobooks/, /recordings/, /voice recorder/, /sound_recorder/, /call_rec/, /whatsapp voice notes/.
+Per-Track Artwork URI (Fixing the Untagged Folder Cover Bug):
+Instead of content://media/external/audio/albumart/<albumId>—which causes MediaStore to assign the first untagged song's cover art to every untagged file in /Download or /Music—LocalMediaRepository.trackArtworkUrl(contentUri) builds "$contentUri/albumart" (content://media/external/audio/media/<id>/albumart), which extracts the artwork embedded in that exact file before falling back to folder art.
+For unindexed files opened via intent or legacy paths (buildSongFromUri), it extracts MediaMetadataRetriever.embeddedPicture and caches it as file://<cacheDir>/embedded_art/<hash>-<size>.img.
+Disc-Packed Track Numbers (trackNumberFromMediaStore):
+MediaStore.Audio.Media.TRACK encodes disc + track as disc * 1000 + track (e.g., Disc 1 Track 3 = 1003). BitChord unpacks if (raw >= 1000) raw % 1000 else raw (and parses "3/12" via substringBefore('/') for MediaMetadataRetriever).
+"Open With" File Manager Integration (MusicLink.LocalFile):
+MainActivity registers an ACTION_VIEW <intent-filter> for content:// and file:// with MIME types audio/*, application/ogg, application/x-ogg, and application/x-flac (because several file managers type .ogg/.flac under application/*).
+MusicLink.consume(intent) stamps bitchord.linkConsumed = true onto the Intent so singleTask Activity recreation (e.g., day/night theme toggle) never replays an old file intent.
+MainActivity calls takePersistableUriPermission(uri, FLAG_GRANT_READ_URI_PERMISSION) (best-effort) and LocalMediaRepository.songFromUri(context, uri), which translates DocumentsContract URIs to canonical MediaStore rows via MediaStore.getMediaUri(context, uri) on API 29+ so liking or playlisting an externally opened file matches the exact Local Music entry!
+Pluggable Extra Scanner (TvUsbMusic):
+LocalMediaRepository.extraLocalMusic provides an extension hook used by TvUsbMusic.install() on Android TV to recursively walk /storage/* and getExternalFilesDirs(null) up to MAX_DEPTH = 4 for USB thumb drives that Android TV's MediaStore refuses to index.
+4.3 OfflinePlaylists vs. LocalPlaylistStore & Non-Destructive Missing-File Checks
+app/src/main/java/com/music/bitchord/data/OfflinePlaylists.kt
+app/src/main/java/com/music/bitchord/data/spotify/LocalPlaylistStore.kt
+How they work together:
+
+OfflinePlaylists (SharedPreferences("bitchord_offline_playlists")) is the dedicated local-file playlist store under local:offline:<id>. It always pins LIKED_ID = "liked" (local:offline:liked) at index 0, exposes liked: StateFlow<Set<String>> of localUris for zero-I/O heart rendering, and persists mutations asynchronously off the main thread using playlists.filter { it !== loaded }.conflate().collect { persist(it) } so 10 rapid likes coalesce into 1–2 background disk writes.
+Non-Destructive Presence Filtering (LocalMediaRepository.present): When displaying an OfflinePlaylist, BitChord does not scan the entire device or permanently delete missing entries when READ_MEDIA_AUDIO is temporarily revoked. It extracts numeric MediaStore IDs, queries MediaStore.Audio.Media._ID IN (...) in batches of 500, checks File.exists() for file:// URIs, and only filters missing MediaStore IDs if hasStoragePermission(context) is currently true (trustMissing).
+LocalPlaylistStore (SharedPreferences("bitchord_local_playlists"), local:playlist:sp_local_*) is a separate store created for Spotify-imported playlists keyed by remote videoId (it does not serialize localUri).
+4.4 Offline Downloads Engine, Process-Death Recovery, Manifest Assembly & Binary Tagging
+Queue, State & Recovery:
+app/src/main/java/com/music/bitchord/download/Downloads.kt
+app/src/main/java/com/music/bitchord/download/PendingDownload.kt
+app/src/main/java/com/music/bitchord/download/DownloadService.kt
+app/src/main/java/com/music/bitchord/download/DrainSupervisor.kt
+app/src/main/java/com/music/bitchord/download/DownloadRecoveryWorker.kt
+app/src/main/java/com/music/bitchord/download/DownloadSession.kt
+app/src/main/java/com/music/bitchord/download/PlaylistSync.kt
+app/src/debug/java/com/music/bitchord/download/DownloadTestReceiver.kt & tools/download-process-death-test.sh
+Storage, Transport & Manifest Reassembly:
+app/src/main/java/com/music/bitchord/download/DownloadStore.kt
+app/src/main/java/com/music/bitchord/download/Downloader.kt
+app/src/main/java/com/music/bitchord/download/ManifestFile.kt
+app/src/main/java/com/music/bitchord/download/OfflineHls.kt
+app/src/main/java/com/music/bitchord/download/OfflineDash.kt
+In-Place Binary Tagging & Embedded Lyrics:
+app/src/main/java/com/music/bitchord/download/MediaTagger.kt
+app/src/main/java/com/music/bitchord/download/FlacTagger.kt
+app/src/main/java/com/music/bitchord/download/Mp4Tagger.kt, Mp4Boxes.kt, Mp4Sidx.kt
+app/src/main/java/com/music/bitchord/download/WebmTagger.kt
+app/src/main/java/com/music/bitchord/download/LyricsTag.kt, LrcWriter.kt, EmbeddedLyrics.kt
+How BitChord's Download Pipeline Achieves Production Reliability:
+
+Off-Main-Thread Enqueue + Durable Write-Ahead Journal (PendingDownload):
+Tapping "Download" on a 40-track album dispatches to enqueueScope (Dispatchers.IO) so stat()/MediaStore existence checks never block a UI frame.
+Before scheduling the service, Downloads.enqueueNow writes PendingDownload entries synchronously (.commit()) to pending_download_jobs_v1.
+Android 12–15 Foreground-Service & Process-Death Recovery (DownloadService + DrainSupervisor + DownloadRecoveryWorker):
+DownloadService runs with foregroundServiceType="dataSync" and spawns WORKERS = 4 concurrent coroutine workers (with IDLE_GRACE_MS = 2_000L so workers don't exit while a batch loop is still enqueueing tracks 2..300).
+DrainSupervisor is a pure-Kotlin testable state machine that closes the classic Android enqueue-during-shutdown race: when workers finish, it re-checks Downloads.busy() and calls stopSelfResult(latestStartId)—restarting the drain automatically if a newer startId arrived mid-shutdown.
+If Android SIGKILLs the process mid-download, DownloadRecoveryWorker (scheduled via WorkManager both as OneTimeWorkRequest.setExpedited(RUN_AS_NON_EXPEDITED_WORK_REQUEST) and a 15-minute periodic safety net that cancels itself once pendingJobs is empty) promotes itself to FOREGROUND_SERVICE_TYPE_DATA_SYNC first—satisfying Android 12+'s background FGS launch restriction—and restarts DownloadService.
+Dual Storage Modes & Atomic Pending Reservation (DownloadStore):
+App-Private Mode (exportDownloads = false, default): Writes to filesDir/downloads/.<Artist - Title.ext>.part and atomically renames on commit(). Supports .webm (Opus), .m4a, .flac, .wav, plus filesDir/offline-hls/<sha256_16>/ packages.
+Shared Music Export Mode (exportDownloads = true): Writes to Music/BitChord via MediaStore.Audio.Media.EXTERNAL_CONTENT_URI with IS_PENDING = 1 on API 29+ (or .part + MediaScannerConnection.scanFile on API 26–28). Automatically pins YouTube streams away from audio/webm (requireM4a = true) because several Android versions reject audio/webm inserts in MediaStore.Audio.
+Mid-Transfer Space Guard: Checks MIN_FREE_BYTES = 64 MB before starting and re-checks StatFs every 8 MB (SPACE_RECHECK_BYTES) ensuring remainingBytes + 8 MB (TRANSFER_HEADROOM_BYTES) fits before tagging rewrites the file.
+Magic-Byte Probing, Chunked Range Fetching & CMAF-to-FLAC/M4A Assembly:
+Downloader.fetch pulls progressive googlevideo streams in 2 MB HTTP Range chunks (defeating server-side 15 kB/s playback-rate throttling to hit line rate) and re-resolves once if a session URL 403/410s mid-flight (verifying contentLength matches before resuming).
+Downloader.probe fetches Range: bytes=0-511 on third-party/module streams to sniff magic bytes (fLaC, RIFF..WAVE, ..ftyp, OggS, 0x1A45DFA3, ID3, #EXTM3U, <MPD) so an XML DASH manifest mislabelled "flac" is never saved as a corrupt .flac.
+ManifestFile reassembles unencrypted CMAF HLS/DASH init + moof/mdat segments directly into native .flac files (extracting STREAMINFO from dfLa and computing exact 36-bit totalSamples so seeking works) or fragmented .m4a files! When a manifest codec cannot be assembled into .flac/.m4a in private mode, OfflineDash and OfflineHls store segment packages under filesDir/offline-hls/<sha256_16>/playlist.m3u8 alongside lyrics.lrc and cover.jpg.
+Zero-Dependency Container Tagging & Dual-Field Synced Lyrics (MediaTagger, EmbeddedLyrics):
+Avoids jaudiotagger (which crashes on Android due to missing javax.imageio). Instead, Downloads.transfer races LyricsTag.forTrack and MediaTagger.artworkFor in parallel with the audio download (async), then tags before destination.commit():
+FlacTagger + MediaTagger.tagFlacStreaming: Rewrites VORBIS_COMMENT + PICTURE at the front of .flac files using a 64 KB streaming copy (skipFully + copyTo), avoiding 3 × 40 MB = 120 MB heap spikes and OutOfMemoryErrors on 24-bit/192 kHz FLACs.
+Mp4Sidx + Mp4Tagger: Builds a version-1 64-bit sidx segment index right after moov on fragmented MP4s (so ALAC/Atmos fMP4 downloads can seek in Media3!), appends udta/meta/ilst (©nam, ©ART, ©alb, ©lyr, covr, and freeform ---- BITCHORD_LYRICS), and shifts stco/co64 chunk offsets by udta.size.
+WebmTagger: Appends Matroska Tags and Attachments (cover.jpg) at the end of Segment, widening known EBML Segment sizes in-place only if they fit the existing VINT width.
+Dual-Field Word-Sync Lyrics: Standard ©lyr / LYRICS gets portable [mm:ss.xx] line-synced LRC so external players don't display raw <mm:ss.xx> tags, while BITCHORD_LYRICS stores enhanced A2 word-by-word timestamps (<mm:ss.xx>) + <R> RTL markers. On playback, EmbeddedLyrics.forUri checks lyrics.lrc sidecar → BITCHORD_LYRICS → standard ©lyr/LYRICS/ID3v2 USLT, enabling full Apple-Music-style syllable/word karaoke 100% offline.
+Artwork Sidecars & Orphan Sweeps: MediaTagger.persistArtwork also writes filesDir/download-artwork/<sha256>.jpg because Android's MediaMetadataRetriever ignores WebM/Matroska attachments. At app startup, BitChordApplication asynchronously sweeps unreferenced offline-hls/ dirs and download-artwork/ files older than 24h (ORPHAN_MIN_AGE_MS).
+Automatic Playlist & Liked Songs Sync (PlaylistSync):
+Uses WorkManager (12h periodic + 4h flex, 6h foreground catch-up, and 20s debounced checkLikedSoon when liking a track) to diff whole-downloaded playlists and Liked Music, auto-downloading up to ASK_ABOVE = 50 new tracks silently (or posting an approval notification above 50) via Downloads.downloadNow.
+4.5 Playback Engine, AudioCache, Decoders (FFmpeg, DSD/DST), Automix & Android Auto
+app/src/main/java/com/music/bitchord/playback/PlayerConnection.kt
+app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
+app/src/main/java/com/music/bitchord/playback/AudioCache.kt & DynamicLruCacheEvictor.kt
+app/src/main/java/com/music/bitchord/playback/LastPlayed.kt & BoundedContextPersistence.kt
+app/src/main/java/com/music/bitchord/playback/dsd/DsdExtractor.kt, DsdDecoders.kt, app/src/main/cpp/dsd/
+app/src/main/java/androidx/media3/decoder/ffmpeg/ & native/ffmpeg/
+app/src/main/java/com/music/bitchord/playback/smart/LocalAudioSource.kt
+app/src/main/java/com/music/bitchord/playback/CarArtwork.kt
+app/src/main/java/com/music/bitchord/playback/SmbDataSource.kt & app/src/main/java/com/music/bitchord/data/remote/EmbeddedArt.kt
+app/src/main/java/com/music/bitchord/playback/audio/bitperfect/ & LosslessOutput.kt
+Critical Playback Mechanics to Understand:
+
+Why Download Resolution Happens in Song.toMediaItem() (Not ResolvingDataSource):
+When building a MediaItem, Song.toMediaItem() checks localUri?.takeUnless(Downloads::isMissingLocalFile) ?: Downloads.verifiedSavedUri(videoId) up front.
+Why? Because AudioCache.playbackFactory inspects dataSpec.uri.scheme: if scheme == "file" || scheme == "content", it bypasses SimpleCache (CacheDataSource) so local/downloaded files are never duplicated into the streaming cache, and DefaultDataSource routes them to FileDataSource/ContentDataSource. If bitchord://watch?v=... waited until ResolvingDataSource to swap in a file:// URI, it would already be below DefaultDataSource, handing file:// to OkHttpDataSource (which crashes with malformed HTTP URL!).
+Swapping content:// to file:// for Backward-Seeking Containers (resolvePlaybackUri):
