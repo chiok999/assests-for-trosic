@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="432" height="432" role="img" aria-label="Trosic Sunset Adaptive Foreground">
+  <g fill="#FFFFFF">
+    <rect x="25.2" y="48.0" width="4.4" height="4.4" rx="2.2" ry="2.2"/>
+    <rect x="32.8" y="41.5" width="4.4" height="17.0" rx="2.2" ry="2.2"/>
+    <rect x="40.4" y="35.5" width="4.4" height="25.0" rx="2.2" ry="2.2"/>
+    <rect x="48.0" y="40.5" width="4.4" height="17.0" rx="2.2" ry="2.2"/>
+    <rect x="55.6" y="31.0" width="4.4" height="30.5" rx="2.2" ry="2.2"/>
+    <rect x="63.2" y="31.0" width="4.4" height="31.5" rx="2.2" ry="2.2"/>
+    <rect x="70.8" y="43.0" width="4.4" height="13.5" rx="2.2" ry="2.2"/>
+    <rect x="78.4" y="48.0" width="4.4" height="4.4" rx="2.2" ry="2.2"/>
+    <path d="M 33.5,72.2 Q 54.0,64.8 74.5,72.2" fill="none" stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round"/>
+  </g>
+</svg>
